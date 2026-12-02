@@ -428,9 +428,7 @@ cudaError_t gemm_bias_gelu_launcher(const half* A, const half* B, const half* bi
 
 
 int main() {
-    // The profiler starts out capturing. Switch it off straight away so nothing before
-    // cudaProfilerStart() below is recorded. The stop is ignored if no CUDA context exists
-    // yet, so force one into existence first with a do-nothing call.
+
     CUDA_CHECK(cudaFree(nullptr));
     CUDA_CHECK(cudaProfilerStop());
 

@@ -1,0 +1,757 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=24mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% ---------- notation macros ----------
+\newcommand{\tn}[1]{\mathbf{#1}}                 % tensor
+\newcommand{\shp}[1]{\ensuremath{[#1]}}          % shape
+\newcommand{\gr}[1]{\bar{\tn{#1}}}               % gradient dL/d(tensor)
+\newcommand{\LN}{\operatorname{LN}}
+\newcommand{\gelu}{\operatorname{gelu}}
+\newcommand{\softmax}{\operatorname{softmax}}
+
+\tikzset{
+  op/.style={draw, rounded corners=2pt, minimum width=64mm, minimum height=7mm,
+             font=\small, fill=blue!6},
+  io/.style={font=\small},
+  sum/.style={draw, circle, inner sep=1.2pt, font=\small, fill=orange!15},
+  lab/.style={font=\scriptsize, text=black!70},
+  big/.style={draw, rounded corners=2pt, minimum width=50mm, minimum height=8mm,
+              font=\small, fill=blue!6},
+  >={Latex[length=2mm]}
+}
+
+\title{GPT-2 from Scratch: Architecture, Training and Inference Specification}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-12mm}
+
+\noindent This document specifies everything that has to exist for a fully
+operational GPT-2: the forward graph, the training step, and cached, batched
+inference. All sizes are written as letters; Section~\ref{sec:symbols} maps the
+letters to the real GPT-2 numbers. The companion document
+\nolinkurl{gpt2_kernel_checklist.tex} turns this specification into a list of
+kernels to write and backward passes to derive.
+
+\tableofcontents
+
+% =====================================================================
+\section{Scope and conventions}
+% =====================================================================
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Model.} GPT-2 is a decoder-only, pre-LayerNorm transformer:
+        $L$ identical blocks, a final LayerNorm, and a linear head onto the
+        vocabulary.
+  \item \textbf{Embeddings are out of scope.} The token table $\tn{E}$
+        \shp{V,D} and position table $\tn{E}_{\mathrm{pos}}$ \shp{T_{\max},D}
+        are filled with random numbers and \emph{frozen}. The only operation
+        they need is a row lookup, $\tn{X}_0[b,t] = \tn{E}[\mathrm{tok}_{b,t}]
+        + \tn{E}_{\mathrm{pos}}[t]$. They receive no gradient, and the output
+        head has its own weight $\tn{W}_u$ (real GPT-2 ties $\tn{W}_u$ to
+        $\tn{E}$; that is listed as optional in the checklist).
+  \item \textbf{Data.} Token ids and targets are random integers in
+        $\{0,\dots,V-1\}$. Section~\ref{sec:sanity} says what loss values to
+        expect from random data.
+  \item \textbf{Row-vector convention.} Activations are rows. A linear layer is
+        $\tn{Y}=\tn{X}\tn{W}+\tn{b}$ with $\tn{W}$ of shape
+        \shp{\text{in},\text{out}}. This matches the layout of the original
+        GPT-2 weights.
+  \item \textbf{Shapes} are written in square brackets, indices are 0-based,
+        and all tensors are 32-bit floats unless stated.
+  \item \textbf{Gradients.} $\gr{X}$ denotes
+        $\partial\mathcal{L}/\partial\tn{X}$ and has the shape of $\tn{X}$.
+  \item \textbf{Name clash.} Italic $V$ is the vocabulary size; bold $\tn{V}$
+        is the attention value tensor.
+\end{itemize}
+
+% =====================================================================
+\section{Symbols and the GPT-2 numbers}\label{sec:symbols}
+% =====================================================================
+
+\begin{center}
+\begin{tabular}{@{}clrrrr@{}}
+\toprule
+Letter & Meaning & small & medium & large & XL \\
+\midrule
+$V$        & vocabulary size                  & 50257 & 50257 & 50257 & 50257 \\
+$T_{\max}$ & maximum context length           & 1024  & 1024  & 1024  & 1024  \\
+$D$        & model (residual stream) width    & 768   & 1024  & 1280  & 1600  \\
+$L$        & number of blocks                 & 12    & 24    & 36    & 48    \\
+$H$        & attention heads per block        & 12    & 16    & 20    & 25    \\
+$d=D/H$    & width of one head                & 64    & 64    & 64    & 64    \\
+$F=4D$     & MLP hidden width                 & 3072  & 4096  & 5120  & 6400  \\
+$\epsilon$ & LayerNorm epsilon                & \multicolumn{4}{c}{$10^{-5}$} \\
+\midrule
+\multicolumn{2}{@{}l}{Parameters per block, $12D^2+13D$}
+           & 7{,}087{,}872 & 12{,}596{,}224 & 19{,}677{,}440 & 30{,}740{,}800 \\
+\multicolumn{2}{@{}l}{Original GPT-2 total (tied head)}
+           & 124.4\,M & 354.8\,M & 774.0\,M & 1557.6\,M \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Run-time sizes (not fixed by the model):
+
+\begin{center}
+\begin{tabular}{@{}cl@{}}
+\toprule
+Letter & Meaning \\
+\midrule
+$B$     & training batch size (sequences per step) \\
+$T$     & sequence length of the current batch, $T\le T_{\max}$ \\
+$S$     & number of KV-cache slots at inference (maximum concurrent queries) \\
+$B_a$   & number of active queries in one decode step, $B_a\le S$ \\
+$n_a$   & number of tokens already cached for active query $a$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Parameter count.} Original GPT-2 has
+$L(12D^2+13D) + 2D + VD + T_{\max}D$ parameters (blocks, final LayerNorm, token
+table shared with the head, position table). For the small model this is
+$85{,}054{,}464 + 1{,}536 + 38{,}597{,}376 + 786{,}432 = 124{,}439{,}808$.
+In this project the tables are frozen and the head is separate, so the
+\emph{trainable} count is $L(12D^2+13D) + 2D + VD$, which is
+$123{,}653{,}376$ for the small model.
+
+% =====================================================================
+\section{Parameters}\label{sec:params}
+% =====================================================================
+
+Every block $\ell\in\{1,\dots,L\}$ owns the following tensors. Block indices
+are dropped when a single block is discussed.
+
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Tensor & Shape & Count & Role \\
+\midrule
+$\boldsymbol{\gamma}_1,\boldsymbol{\beta}_1$ & \shp{D}, \shp{D} & $2D$ & LayerNorm before attention \\
+$\tn{W}_{qkv},\tn{b}_{qkv}$ & \shp{D,3D}, \shp{3D} & $3D^2+3D$ & query/key/value projection \\
+$\tn{W}_o,\tn{b}_o$ & \shp{D,D}, \shp{D} & $D^2+D$ & attention output projection \\
+$\boldsymbol{\gamma}_2,\boldsymbol{\beta}_2$ & \shp{D}, \shp{D} & $2D$ & LayerNorm before MLP \\
+$\tn{W}_1,\tn{b}_1$ & \shp{D,F}, \shp{F} & $4D^2+4D$ & MLP expand \\
+$\tn{W}_2,\tn{b}_2$ & \shp{F,D}, \shp{D} & $4D^2+D$ & MLP contract \\
+\midrule
+\multicolumn{2}{@{}l}{Block total} & $12D^2+13D$ & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Outside the blocks:
+
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Tensor & Shape & Trainable & Role \\
+\midrule
+$\tn{E}$ & \shp{V,D} & no (random) & token table \\
+$\tn{E}_{\mathrm{pos}}$ & \shp{T_{\max},D} & no (random) & position table \\
+$\boldsymbol{\gamma}_f,\boldsymbol{\beta}_f$ & \shp{D}, \shp{D} & yes & final LayerNorm \\
+$\tn{W}_u$ & \shp{D,V} & yes & output head, no bias \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Initialisation.} Weights $\sim\mathcal{N}(0,\,0.02^2)$, biases $0$,
+$\boldsymbol{\gamma}=1$, $\boldsymbol{\beta}=0$. The two projections that write
+into the residual stream ($\tn{W}_o$, $\tn{W}_2$) are commonly initialised with
+the smaller standard deviation $0.02/\sqrt{2L}$ so the residual stream does not
+grow with depth at step~0. The frozen tables can use the same
+$\mathcal{N}(0,0.02^2)$.
+
+% =====================================================================
+\section{The forward graph}\label{sec:forward}
+% =====================================================================
+
+\subsection{Top level}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=5mm]
+  \node[io] (tok) {token ids \shp{B,T} (random ints)};
+  \node[big, below=of tok] (emb) {\textbf{E0}\; frozen lookup $\tn{E}[\cdot]+\tn{E}_{\mathrm{pos}}[\cdot]$};
+  \node[big, below=of emb] (b1) {Block 1};
+  \node[io, below=2mm of b1] (dots) {$\vdots$};
+  \node[big, below=2mm of dots] (bL) {Block $L$};
+  \node[big, below=of bL] (lnf) {\textbf{H1}\; LayerNorm $(\boldsymbol{\gamma}_f,\boldsymbol{\beta}_f)$};
+  \node[big, below=of lnf] (head) {\textbf{H2}\; head $\boldsymbol{\Lambda}=\tn{N}\tn{W}_u$};
+  \node[big, below left=9mm and -18mm of head, fill=green!10] (loss)
+       {\textbf{C1}\; softmax cross-entropy};
+  \node[big, below right=9mm and -18mm of head, fill=red!8] (samp)
+       {\textbf{G1}\; sample next token};
+  \node[io, left=6mm of loss] (tgt) {targets \shp{B,T}};
+  \draw[->] (tok) -- (emb);
+  \draw[->] (emb) -- node[right,lab] {$\tn{X}_0$ \shp{B,T,D}} (b1);
+  \draw[->] (b1) -- (dots);
+  \draw[->] (dots) -- (bL);
+  \draw[->] (bL) -- node[right,lab] {$\tn{X}_L$ \shp{B,T,D}} (lnf);
+  \draw[->] (lnf) -- node[right,lab] {$\tn{N}$ \shp{B,T,D}} (head);
+  \draw[->] (head.south) -- ++(0,-3mm) -| node[pos=0.78,left,lab] {training} (loss.north);
+  \draw[->] (head.south) -- ++(0,-3mm) -| node[pos=0.78,right,lab] {inference} (samp.north);
+  \draw[->] (tgt) -- (loss);
+  \node[io, below=4mm of loss] (l) {scalar loss $\mathcal{L}$};
+  \draw[->] (loss) -- (l);
+  \node[io, below=4mm of samp] (nt) {next token id};
+  \draw[->] (samp) -- (nt);
+\end{tikzpicture}
+\caption{The whole model. $\boldsymbol{\Lambda}$ are the logits, shape
+\shp{B,T,V}. The same stack serves training and inference; only the tail
+differs.}
+\label{fig:top}
+\end{figure}
+
+\subsection{One transformer block}
+
+The block is defined once here and stacked $L$ times with separate parameters.
+Step labels (A1\dots A10, M1\dots M5) are reused throughout both documents.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=4.6mm]
+  \node[io] (x) {$\tn{X}_{\ell-1}$ \shp{B,T,D}};
+  \node[op, below=of x]     (ln1)  {\textbf{A1}\; LayerNorm $(\boldsymbol{\gamma}_1,\boldsymbol{\beta}_1)$};
+  \node[op, below=of ln1]   (qkv)  {\textbf{A2}\; linear $D\to 3D$ \;$(\tn{W}_{qkv},\tn{b}_{qkv})$};
+  \node[op, below=of qkv]   (spl)  {\textbf{A3}\; split into $\tn{Q},\tn{K},\tn{V}$; view as $H$ heads};
+  \node[op, below=of spl]   (sc)   {\textbf{A4}\; scores $\tn{S}=\tn{Q}\tn{K}^{\top}/\sqrt{d}$};
+  \node[op, below=of sc]    (sm)   {\textbf{A5}\; causal mask \quad \textbf{A6}\; row softmax};
+  \node[op, below=of sm]    (pv)   {\textbf{A7}\; mix values $\tn{O}=\tn{P}\tn{V}$};
+  \node[op, below=of pv]    (mrg)  {\textbf{A8}\; merge heads};
+  \node[op, below=of mrg]   (prj)  {\textbf{A9}\; linear $D\to D$ \;$(\tn{W}_o,\tn{b}_o)$};
+  \node[sum, below=of prj]  (add1) {$+$};
+  \node[io, below=3mm of add1] (xm) {$\tn{X}'$ \shp{B,T,D}};
+  \node[op, below=of xm]    (ln2)  {\textbf{M1}\; LayerNorm $(\boldsymbol{\gamma}_2,\boldsymbol{\beta}_2)$};
+  \node[op, below=of ln2]   (fc)   {\textbf{M2}\; linear $D\to F$ \;$(\tn{W}_1,\tn{b}_1)$};
+  \node[op, below=of fc]    (act)  {\textbf{M3}\; GELU};
+  \node[op, below=of act]   (pr2)  {\textbf{M4}\; linear $F\to D$ \;$(\tn{W}_2,\tn{b}_2)$};
+  \node[sum, below=of pr2]  (add2) {$+$};
+  \node[io, below=3mm of add2] (xo) {$\tn{X}_{\ell}$ \shp{B,T,D}};
+
+  \draw[->] (x) -- (ln1);
+  \draw[->] (ln1) -- node[right,lab] {$\tn{A}$ \shp{B,T,D}} (qkv);
+  \draw[->] (qkv) -- node[right,lab] {\shp{B,T,3D}} (spl);
+  \draw[->] (spl) -- node[right,lab] {$\tn{Q},\tn{K},\tn{V}$ each \shp{B,H,T,d}} (sc);
+  \draw[->] (sc) -- node[right,lab] {$\tn{S}$ \shp{B,H,T,T}} (sm);
+  \draw[->] (sm) -- node[right,lab] {$\tn{P}$ \shp{B,H,T,T}} (pv);
+  \draw[->] (pv) -- node[right,lab] {$\tn{O}$ \shp{B,H,T,d}} (mrg);
+  \draw[->] (mrg) -- node[right,lab] {$\tn{O}_m$ \shp{B,T,D}} (prj);
+  \draw[->] (prj) -- node[right,lab] {$\tn{U}$ \shp{B,T,D}} (add1);
+  \draw[->] (add1) -- (xm);
+  \draw[->] (xm) -- (ln2);
+  \draw[->] (ln2) -- node[right,lab] {$\tn{M}$ \shp{B,T,D}} (fc);
+  \draw[->] (fc) -- node[right,lab] {$\tn{Z}$ \shp{B,T,F}} (act);
+  \draw[->] (act) -- node[right,lab] {$\tn{G}$ \shp{B,T,F}} (pr2);
+  \draw[->] (pr2) -- node[right,lab] {$\tn{R}$ \shp{B,T,D}} (add2);
+  \draw[->] (add2) -- (xo);
+
+  % residual paths
+  \coordinate (r1) at ([xshift=-44mm]x.center);
+  \draw[->, thick, orange!70!black] (x.west) -- (r1) |- (add1.west);
+  \node[lab, rotate=90, anchor=south] at ([xshift=-44mm]sc.center) {residual (identity)};
+  \coordinate (r2) at ([xshift=-44mm]xm.center);
+  \draw[->, thick, orange!70!black] (xm.west) -- (r2) |- (add2.west);
+  \node[lab, rotate=90, anchor=south] at ([xshift=-44mm]act.center) {residual (identity)};
+
+  % V bypass
+  \draw[->, densely dashed] (spl.east) -- ++(30mm,0) |- node[pos=0.25,right,lab] {$\tn{V}$} (pv.east);
+\end{tikzpicture}
+\caption{One transformer block. The dashed line shows that $\tn{V}$ skips the
+score and softmax steps. The orange lines are the two residual connections;
+note that LayerNorm sits on the branch, not on the residual path (pre-LN).}
+\label{fig:block}
+\end{figure}
+
+\subsection{Step-by-step definition}
+
+Let $\tn{X}=\tn{X}_{\ell-1}$ be the block input, shape \shp{B,T,D}.
+
+\paragraph{LayerNorm (A1, M1, H1).} For every row $\tn{x}\in\mathbb{R}^{D}$
+(one position of one sequence) independently:
+\begin{align}
+  \mu &= \frac{1}{D}\sum_{i=0}^{D-1} x_i, &
+  \sigma^2 &= \frac{1}{D}\sum_{i=0}^{D-1}(x_i-\mu)^2, &
+  \hat{x}_i &= \frac{x_i-\mu}{\sqrt{\sigma^2+\epsilon}}, &
+  \LN(\tn{x})_i &= \gamma_i\hat{x}_i+\beta_i .
+\end{align}
+The variance is the biased one (divide by $D$). The per-row scalar
+$r=1/\sqrt{\sigma^2+\epsilon}$ is reused by the backward pass.
+
+\paragraph{Attention branch.}
+\begin{align*}
+\textbf{A1}\quad & \tn{A} = \LN(\tn{X};\boldsymbol{\gamma}_1,\boldsymbol{\beta}_1)
+      && \shp{B,T,D} \\
+\textbf{A2}\quad & [\,\tn{Q}_m \,|\, \tn{K}_m \,|\, \tn{V}_m\,] = \tn{A}\tn{W}_{qkv}+\tn{b}_{qkv}
+      && \shp{B,T,3D} \\
+\textbf{A3}\quad & \tn{Q}[b,h,t,j] = \tn{Q}_m[b,t,\,hd+j] \quad\text{(same for $\tn{K},\tn{V}$)}
+      && \shp{B,H,T,d} \\
+\textbf{A4}\quad & \tn{S}[b,h,i,j] = \tfrac{1}{\sqrt{d}}\textstyle\sum_{c=0}^{d-1}\tn{Q}[b,h,i,c]\,\tn{K}[b,h,j,c]
+      && \shp{B,H,T,T} \\
+\textbf{A5}\quad & \tn{S}[b,h,i,j] \leftarrow -\infty \quad\text{for } j>i
+      && \text{causal mask} \\
+\textbf{A6}\quad & \tn{P}[b,h,i,j] = \frac{\exp \tn{S}[b,h,i,j]}{\sum_{j'\le i}\exp \tn{S}[b,h,i,j']}
+      && \shp{B,H,T,T} \\
+\textbf{A7}\quad & \tn{O}[b,h,i,c] = \textstyle\sum_{j\le i}\tn{P}[b,h,i,j]\,\tn{V}[b,h,j,c]
+      && \shp{B,H,T,d} \\
+\textbf{A8}\quad & \tn{O}_m[b,t,\,hd+c] = \tn{O}[b,h,t,c]
+      && \shp{B,T,D} \\
+\textbf{A9}\quad & \tn{U} = \tn{O}_m\tn{W}_o+\tn{b}_o
+      && \shp{B,T,D} \\
+\textbf{A10}\quad & \tn{X}' = \tn{X}+\tn{U}
+      && \shp{B,T,D}
+\end{align*}
+
+\noindent Notes for implementation:
+\begin{itemize}[leftmargin=*]
+  \item A3 and A8 are pure re-indexing. The slice of columns $[hd,\,hd+d)$ of a
+        \shp{B,T,D} tensor \emph{is} head $h$; a kernel that takes a stride
+        can read heads in place, so neither step needs to move memory.
+  \item Because of the mask, row $i$ of $\tn{S}$ and $\tn{P}$ only has $i+1$
+        live entries. Only the lower triangle needs to be computed, and the
+        softmax should subtract the row maximum before exponentiating.
+  \item A4--A7 are implemented as one fused kernel (FlashAttention style):
+        $\tn{S}$ and $\tn{P}$ are defined here for the mathematics but are
+        never written to memory. In the backward table below, A7 to A4 are
+        likewise one kernel.
+\end{itemize}
+
+\paragraph{MLP branch.}
+\begin{align*}
+\textbf{M1}\quad & \tn{M} = \LN(\tn{X}';\boldsymbol{\gamma}_2,\boldsymbol{\beta}_2) && \shp{B,T,D} \\
+\textbf{M2}\quad & \tn{Z} = \tn{M}\tn{W}_1+\tn{b}_1 && \shp{B,T,F} \\
+\textbf{M3}\quad & \tn{G} = \gelu(\tn{Z}) && \shp{B,T,F} \\
+\textbf{M4}\quad & \tn{R} = \tn{G}\tn{W}_2+\tn{b}_2 && \shp{B,T,D} \\
+\textbf{M5}\quad & \tn{X}_{\ell} = \tn{X}'+\tn{R} && \shp{B,T,D}
+\end{align*}
+GPT-2 uses the tanh approximation of GELU, applied elementwise:
+\begin{equation}
+  \gelu(z) = \tfrac{1}{2}\,z\left(1+\tanh\!\Big(\sqrt{\tfrac{2}{\pi}}\,\big(z+0.044715\,z^{3}\big)\Big)\right).
+\end{equation}
+
+\paragraph{Tail.}
+\begin{align*}
+\textbf{H1}\quad & \tn{N} = \LN(\tn{X}_L;\boldsymbol{\gamma}_f,\boldsymbol{\beta}_f) && \shp{B,T,D} \\
+\textbf{H2}\quad & \boldsymbol{\Lambda} = \tn{N}\tn{W}_u && \shp{B,T,V}
+\end{align*}
+
+\paragraph{Dropout (optional).} Original GPT-2 trains with dropout $p=0.1$ in
+three places: on $\tn{X}_0$, on $\tn{P}$ after A6, and on $\tn{U}$ and $\tn{R}$
+before the residual adds. With random data there is nothing to regularise, so
+this specification runs with $p=0$. If added later, each site needs a stored
+mask for the backward pass and must be disabled at inference.
+
+\subsection{How the steps group into kernels}\label{sec:grouping}
+
+The steps above are the mathematics. The kernels that implement them are
+coarser, because cheap memory-bound steps are fused into a neighbour:
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Steps & One kernel \\
+\midrule
+E0 & lookup + position add \\
+A1, block 1 only & LayerNorm, standalone \\
+A2 & matrix product + bias \\
+A4 + A5 + A6 + A7 & fused attention (A3, A8 are strides) \\
+A9 & matrix product + bias \\
+A10 + M1 & residual add + LayerNorm \\
+M2 + M3 & matrix product + bias + GELU \\
+M4 & matrix product + bias \\
+M5 + next block's A1 (or H1) & residual add + LayerNorm \\
+H2 & matrix product \\
+C1 & softmax + cross-entropy + gradient \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent So one block is seven kernel launches, there is no standalone bias
+add or residual add, and the second residual add of a block is fused with the
+\emph{next} block's first LayerNorm. The checklist document records which
+existing implementations this grouping follows.
+
+\subsection{Where the arithmetic goes}\label{sec:cost}
+
+Multiply--adds for one forward pass, counting matrix products only:
+
+\begin{center}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Step & Multiply--adds & small, $B{=}1$, $T{=}1024$ \\
+\midrule
+A2 + A9 + M2 + M4, per block & $12\,BTD^2$ & $7.2\times10^{9}$ \\
+A4 + A7, per block (full square) & $2\,BT^2D$ & $1.6\times10^{9}$ \\
+All $L$ blocks & $L(12\,BTD^2+2\,BT^2D)$ & $1.06\times10^{11}$ \\
+H2 head & $BTDV$ & $3.95\times10^{10}$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent Two consequences: the four linear layers dominate each block, and the
+head alone is roughly a quarter of the whole small model, because $V\gg D$.
+Exploiting the causal triangle halves the attention row.
+
+% =====================================================================
+\section{Training}\label{sec:training}
+% =====================================================================
+
+\subsection{Loss (C1)}
+
+Targets are $y_{b,t}\in\{0,\dots,V-1\}$. In the usual language-model setup
+$y_{b,t}$ is the token at position $t+1$; here they are simply random. With
+$\boldsymbol{\lambda}=\boldsymbol{\Lambda}[b,t,:]$ the per-position loss is
+\begin{equation}
+  \ell_{b,t} = -\lambda_{y_{b,t}} + \log\sum_{v=0}^{V-1}\exp\lambda_v ,
+  \qquad
+  \mathcal{L} = \frac{1}{BT}\sum_{b,t}\ell_{b,t}.
+\end{equation}
+Compute the log-sum-exp as $m+\log\sum_v\exp(\lambda_v-m)$ with
+$m=\max_v\lambda_v$. The softmax probabilities are never needed on their own in
+training, only inside this expression and its gradient.
+
+\subsection{One training step}
+
+\begin{enumerate}[leftmargin=*]
+  \item Draw a batch: token ids and targets, each \shp{B,T}.
+  \item Forward pass (Section~\ref{sec:forward}), keeping the tensors listed in
+        Section~\ref{sec:saved}.
+  \item Loss C1, which also produces $\gr{\Lambda}$.
+  \item Backward pass (Section~\ref{sec:backward}), filling one gradient tensor
+        per trainable parameter.
+  \item Global gradient clipping.
+  \item AdamW update.
+\end{enumerate}
+
+\subsection{What the forward pass must keep}\label{sec:saved}
+
+Backward needs these tensors from forward, per block unless noted:
+
+\begin{center}
+\begin{tabular}{@{}llp{72mm}@{}}
+\toprule
+Kept & Shape & Needed by the backward of \\
+\midrule
+$\hat{\tn{x}}$ and $r$ of A1 & \shp{B,T,D}, \shp{B,T} & A1 \\
+$\tn{A}$ & \shp{B,T,D} & A2 (weight gradient) \\
+$\tn{Q},\tn{K}$ & \shp{B,T,D} each & A4 \\
+$\tn{V}$ & \shp{B,T,D} & A7 \\
+row log-sum-exp of $\tn{S}$ & \shp{B,H,T} & A6 and A7 (to rebuild $\tn{P}$) \\
+$\tn{O}_m$ & \shp{B,T,D} & A9 (weight gradient) \\
+$\hat{\tn{x}}$ and $r$ of M1 & \shp{B,T,D}, \shp{B,T} & M1 \\
+$\tn{M}$ & \shp{B,T,D} & M2 (weight gradient) \\
+$\tn{Z}$ & \shp{B,T,F} & M3 \\
+$\tn{G}$ & \shp{B,T,F} & M4 (weight gradient) \\
+\midrule
+$\hat{\tn{x}}$, $r$ of H1; $\tn{N}$ & \shp{B,T,D} & H1, H2 (once, not per block) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent $\tn{A}$ and $\tn{M}$ can be rebuilt from $\hat{\tn{x}}$ as
+$\boldsymbol{\gamma}\hat{\tn{x}}+\boldsymbol{\beta}$ if memory matters more
+than time. Attention is one fused kernel (A4--A7), so $\tn{S}$ and $\tn{P}$
+are never stored: backward rebuilds $\tn{P}$ block by block from $\tn{Q}$,
+$\tn{K}$ and the saved row log-sum-exp. Storing $\tn{P}$ instead would cost
+$BHT^2$ floats per block, about 600\,MB per sequence across the small model
+at $T=1024$. The residual adds need nothing saved.
+
+\subsection{Backward graph}\label{sec:backward}
+
+Backward walks Figure~\ref{fig:top} and Figure~\ref{fig:block} in reverse.
+This table states only the data flow; the formulas are for you to derive, with
+an answer key at the end of the checklist document.
+
+\begin{center}
+\begin{longtable}{@{}lp{40mm}p{52mm}p{38mm}@{}}
+\toprule
+Step & Receives & Produces & Uses from forward \\
+\midrule
+\endhead
+C1  & targets, $\boldsymbol{\Lambda}$ & $\gr{\Lambda}$ & $\boldsymbol{\Lambda}$ \\
+H2  & $\gr{\Lambda}$ & $\gr{N}$, $\gr{W}_u$ & $\tn{N}$, $\tn{W}_u$ \\
+H1  & $\gr{N}$ & $\gr{X}_L$, $\bar{\boldsymbol{\gamma}}_f$, $\bar{\boldsymbol{\beta}}_f$ & $\hat{\tn{x}}$, $r$ \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{For $\ell=L$ down to $1$, starting from $\gr{X}_{\ell}$:}} \\
+M5  & $\gr{X}_{\ell}$ & $\gr{R}=\gr{X}_{\ell}$ and a copy kept for $\gr{X}'$ & nothing \\
+M4  & $\gr{R}$ & $\gr{G}$, $\gr{W}_2$, $\gr{b}_2$ & $\tn{G}$, $\tn{W}_2$ \\
+M3  & $\gr{G}$ & $\gr{Z}$ & $\tn{Z}$ \\
+M2  & $\gr{Z}$ & $\gr{M}$, $\gr{W}_1$, $\gr{b}_1$ & $\tn{M}$, $\tn{W}_1$ \\
+M1  & $\gr{M}$ & branch part of $\gr{X}'$, $\bar{\boldsymbol{\gamma}}_2$, $\bar{\boldsymbol{\beta}}_2$ & $\hat{\tn{x}}$, $r$ \\
+join & both parts & $\gr{X}' = \gr{X}_{\ell} + (\text{M1 output})$ & nothing \\
+A10 & $\gr{X}'$ & $\gr{U}=\gr{X}'$ and a copy kept for $\gr{X}_{\ell-1}$ & nothing \\
+A9  & $\gr{U}$ & $\gr{O}_m$, $\gr{W}_o$, $\gr{b}_o$ & $\tn{O}_m$, $\tn{W}_o$ \\
+A8  & $\gr{O}_m$ & $\gr{O}$ (re-index) & nothing \\
+A7  & $\gr{O}$ & $\gr{P}$, $\gr{V}$ & $\tn{P}$ (rebuilt), $\tn{V}$, $\tn{O}$ \\
+A6, A5 & $\gr{P}$ & $\gr{S}$ (zero above the diagonal) & $\tn{P}$ (rebuilt) \\
+A4  & $\gr{S}$ & $\gr{Q}$, $\gr{K}$ & $\tn{Q}$, $\tn{K}$ \\
+A3  & $\gr{Q},\gr{K},\gr{V}$ & concatenated \shp{B,T,3D} gradient & nothing \\
+A2  & that gradient & $\gr{A}$, $\gr{W}_{qkv}$, $\gr{b}_{qkv}$ & $\tn{A}$, $\tn{W}_{qkv}$ \\
+A1  & $\gr{A}$ & branch part of $\gr{X}_{\ell-1}$, $\bar{\boldsymbol{\gamma}}_1$, $\bar{\boldsymbol{\beta}}_1$ & $\hat{\tn{x}}$, $r$ \\
+join & both parts & $\gr{X}_{\ell-1} = \gr{X}' + (\text{A1 output})$ & nothing \\
+\midrule
+E0 & $\gr{X}_0$ & discarded (tables are frozen) & \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\noindent Two structural rules cover every join: a tensor used in two places
+receives the \emph{sum} of the two incoming gradients (the residual
+connections), and every parameter gradient is summed over all $B\cdot T$ rows.
+
+\subsection{Optimiser}
+
+\paragraph{Gradient clipping.} With $g$ ranging over every element of every
+parameter gradient, compute $\|g\|_2=\sqrt{\sum g^2}$ and scale all gradients by
+$c=\min\!\big(1,\;g_{\max}/\|g\|_2\big)$. Typical $g_{\max}=1$.
+
+\paragraph{AdamW.} For each parameter $\theta$ with clipped gradient $g$, at
+step $k=1,2,\dots$:
+\begin{align}
+  m &\leftarrow \beta_1 m + (1-\beta_1)\,g, &
+  v &\leftarrow \beta_2 v + (1-\beta_2)\,g^2, \\
+  \hat m &= \frac{m}{1-\beta_1^{\,k}}, &
+  \hat v &= \frac{v}{1-\beta_2^{\,k}}, \\
+  \theta &\leftarrow \theta - \eta_k\left(\frac{\hat m}{\sqrt{\hat v}+\epsilon_{\mathrm{adam}}} + \lambda\,\theta\right). &&
+\end{align}
+State per parameter: $m$ and $v$, same shape as $\theta$, initialised to zero.
+So training memory for parameters is four copies: $\theta$, $g$, $m$, $v$.
+
+\paragraph{Weight decay groups.} $\lambda$ applies to the matrices
+($\tn{W}_{qkv},\tn{W}_o,\tn{W}_1,\tn{W}_2,\tn{W}_u$) and is zero for biases and
+LayerNorm $\boldsymbol{\gamma},\boldsymbol{\beta}$.
+
+\paragraph{Reasonable defaults.} These are the values commonly used when
+reproducing GPT-2 small, not values published with the original model:
+$\eta=6\times10^{-4}$ peak with linear warm-up then cosine decay,
+$\beta_1=0.9$, $\beta_2=0.95$, $\epsilon_{\mathrm{adam}}=10^{-8}$,
+$\lambda=0.1$.
+
+\subsection{What random data will show}\label{sec:sanity}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Initial loss.} With the small initialisation the logits are
+        near zero, so the first loss should be close to
+        $\ln V=\ln 50257\approx 10.82$. A very different value means a bug in
+        the forward pass or the loss.
+  \item \textbf{Fresh random batches every step.} There is nothing to learn;
+        the loss stays near $\ln V$. This is expected.
+  \item \textbf{One fixed batch reused every step.} The model can memorise it
+        and the loss should fall towards zero. This is the end-to-end test
+        that forward, backward and the optimiser agree.
+\end{itemize}
+
+% =====================================================================
+\section{Inference with a KV cache}\label{sec:inference}
+% =====================================================================
+
+\subsection{Why a cache works}
+
+Generation appends one token at a time. Because of the causal mask, the
+activations at positions $0\dots t-1$ do not change when position $t$ is added.
+The only thing position $t$ needs from the past, in each block, is the past
+keys and values (for A4 and A7). Storing those lets a decode step process one
+new row per block instead of the whole sequence.
+
+\paragraph{Cache contents.} For each block $\ell$ and each sequence, the keys
+and values of every position seen so far:
+\[
+  \tn{K}^{(\ell)}_{\mathrm{c}},\ \tn{V}^{(\ell)}_{\mathrm{c}} \quad \shp{H,\,T_{\max},\,d}
+  \quad\text{plus one length counter } n .
+\]
+Memory per sequence is $2\,L\,T_{\max}\,D$ floats: 75.5\,MB for the small
+model and 629\,MB for XL, in 32-bit floats.
+
+\subsection{Two phases}
+
+\paragraph{Prefill.} Run the prompt of length $T_p$ through the ordinary
+forward pass with $B=1$, $T=T_p$, and in every block copy $\tn{K}$ and $\tn{V}$
+from A3 into cache rows $0\dots T_p-1$. Set $n=T_p$. Only the last position
+needs the tail: apply H1 and H2 to row $T_p-1$ alone (shape \shp{1,D}), which
+avoids $T_p-1$ rows of the expensive head. Sample the first new token.
+
+\paragraph{Decode step.} Input is one row
+$\tn{x}=\tn{E}[\mathrm{tok}]+\tn{E}_{\mathrm{pos}}[n]$, shape \shp{1,D}. In
+every block:
+
+\begin{align*}
+\textbf{A1}\quad & \tn{a} = \LN(\tn{x}) && \shp{1,D} \\
+\textbf{A2}\quad & [\,\tn{q}\,|\,\tn{k}\,|\,\tn{v}\,] = \tn{a}\tn{W}_{qkv}+\tn{b}_{qkv} && \shp{1,3D} \\
+\textbf{D1}\quad & \tn{K}_{\mathrm{c}}[h,n,:]\leftarrow \tn{k}_h,\quad \tn{V}_{\mathrm{c}}[h,n,:]\leftarrow \tn{v}_h && \text{append to cache} \\
+\textbf{D2}\quad & s_{h,j} = \tfrac{1}{\sqrt d}\,\tn{q}_h\cdot\tn{K}_{\mathrm{c}}[h,j,:],\quad j=0\dots n && \shp{H,\,n+1} \\
+\textbf{D3}\quad & \tn{p}_h = \softmax(\tn{s}_h) && \shp{H,\,n+1} \\
+\textbf{D4}\quad & \tn{o}_h = \textstyle\sum_{j=0}^{n} p_{h,j}\,\tn{V}_{\mathrm{c}}[h,j,:] && \shp{H,d}\to\shp{1,D} \\
+\textbf{A9--M5}\quad & \text{exactly as in training, with one row} &&
+\end{align*}
+
+\noindent After the last block, $n\leftarrow n+1$, then H1, H2 and sampling on
+the single row. D1--D4 are one kernel, and the rest of the step uses the
+grouping of Section~\ref{sec:grouping} unchanged. No causal mask is needed in D2: everything in the cache is in
+the past, and the new token attends to itself through the row just appended.
+
+\paragraph{Cost per decode step,} one sequence: $12D^2$ multiply--adds per
+block for the linear layers, $2(n+1)D$ for attention, and $DV$ for the head.
+Without the cache each new token would cost a full forward pass over $n+1$
+positions.
+
+\paragraph{Context limit.} Stop when $n=T_{\max}$. Sliding the window is not
+compatible with the cache, because absolute position rows are baked into every
+cached key and value.
+
+\subsection{Sampling (G1)}
+
+Per sequence, from the logits $\boldsymbol{\lambda}$ \shp{V}: divide by
+temperature $\tau$; optionally keep only the top-$k$ logits and set the rest to
+$-\infty$; softmax; draw one index from the resulting distribution (inverse CDF
+with one uniform random number). Greedy decoding is $\arg\max$ and skips all of
+that. A query ends when it has produced its token budget, hits $n=T_{\max}$,
+or samples the end-of-text id (50256 in GPT-2); with a randomly trained model
+the last case is rare, so the token budget is the practical stop.
+
+\subsection{Serving many queries at once}\label{sec:batching}
+
+Each query has its own cache and its own length, but all queries share the
+weights. The goal is that every decode step does useful work for every active
+query and nothing else.
+
+\paragraph{What batching buys.} A decode step for a single query is a chain of
+matrix--vector products: every weight is read from memory to be used once.
+Stacking $B_a$ queries turns each of them into a matrix--matrix product with
+$B_a$ rows, so each weight read is reused $B_a$ times. All of A1, A2, A9, M1--M5,
+H1, H2 batch this way with no awkwardness, because they act on each row
+independently and every query contributes exactly one row.
+
+\paragraph{What cannot be shared.} D1--D4. Query $a$ reads only its own cache,
+and the caches have different lengths $n_a$.
+
+\paragraph{Slot pool.} Allocate the cache once for $S$ slots:
+\[
+  \tn{K}_{\mathrm{c}},\ \tn{V}_{\mathrm{c}} \quad \shp{L,\,S,\,H,\,T_{\max},\,d},
+  \qquad \texttt{len}\ \shp{S} .
+\]
+A query is assigned a slot for its lifetime. Cache memory never moves; the
+decode step refers to it through slot indices.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=1cm,y=0.62cm]
+  \foreach \s/\n/\st in {0/6.4/{active, $n=820$},1/1.9/{active, $n=243$},2/0/{free},3/4.1/{active, $n=525$}} {
+    \fill[blue!22] (0,-\s) rectangle (\n,-\s+0.7);
+    \draw (0,-\s) rectangle (8,-\s+0.7);
+    \node[left, font=\small] at (0,-\s+0.35) {slot \s};
+    \node[right, font=\small] at (8,-\s+0.35) {\st};
+  }
+  \draw[<->] (0,-3.5) -- node[below, font=\scriptsize] {$T_{\max}$ positions} (8,-3.5);
+  \node[font=\small, anchor=west] at (0,1.3) {one block's key cache (values identical in layout)};
+\end{tikzpicture}
+\caption{Cache slots with different fill levels. A decode step here has
+$B_a=3$: the dense layers run on a packed \shp{3,D} matrix while attention
+reads 821, 244 and 526 cached rows respectively.}
+\label{fig:slots}
+\end{figure}
+
+\paragraph{One batched decode step.} Inputs: \texttt{slot}\shp{B_a},
+\texttt{tok}\shp{B_a}. Activations are packed densely as \shp{B_a,D} in the
+order of the active list.
+
+\begin{enumerate}[leftmargin=*]
+  \item $\tn{X}[a] = \tn{E}[\texttt{tok}_a] + \tn{E}_{\mathrm{pos}}[\texttt{len}[\texttt{slot}_a]]$.
+        Each query uses its own position.
+  \item For each block: A1 and A2 on \shp{B_a,D}; D1 writes row $a$ into slot
+        $\texttt{slot}_a$ at position $n_a$; D2--D4 run per (query, head) with
+        loop bound $n_a+1$; then A9--M5 on \shp{B_a,D}.
+  \item $\texttt{len}[\texttt{slot}_a] \mathrel{+}= 1$ for all active $a$.
+  \item H1, H2 on \shp{B_a,D} giving logits \shp{B_a,V}; G1 per row.
+  \item Remove finished queries from the active list and free their slots.
+\end{enumerate}
+
+\paragraph{Ragged attention, not padded attention.} The simple way to batch
+D2--D4 is to pad every query to $\max_a n_a$ and mask the padding. That spends
+work proportional to $B_a\cdot\max_a n_a$. Since the attention kernel is yours,
+give it the length array and let each (query, head) unit of work loop to its own
+bound; the work becomes $\sum_a (n_a+1)$, with nothing wasted on padding. Only
+the per-row softmax needs to know its own length.
+
+\paragraph{Continuous batching.} Do not wait for a whole batch to finish. The
+serving loop is:
+
+\begin{verbatim}
+loop:
+    while a slot is free and a request is waiting:
+        s = take free slot
+        prefill request into slot s        (writes cache rows 0..Tp-1)
+        add (s, first sampled token) to the active list
+    if active list is empty: wait for a request
+    run one batched decode step over the active list
+    for each query that finished: return its tokens, free its slot
+\end{verbatim}
+
+\noindent A finished query's slot is reused by the next request at the very
+next step, so the batch stays as full as the load allows. Freeing a slot is
+just setting its length to zero; stale rows are overwritten by the next
+prefill.
+
+\paragraph{Batching the prefill too.} Several prompts of different lengths can
+share one forward pass if they are padded \emph{on the right} to the longest.
+The causal mask already stops real positions from seeing the padding to their
+right, so no extra mask is required: for prompt $a$ of length $T_a$ take the
+tail at row $T_a-1$, set $\texttt{len}=T_a$, and ignore the cache rows beyond
+it. The wasted work is only the padded rows themselves.
+
+\paragraph{Cache layout choice.} Two layouts of one slot are reasonable, and
+which is faster depends on your target, so measure:
+\begin{itemize}[leftmargin=*]
+  \item \shp{H,T_{\max},d}: each head's keys are one contiguous block, which
+        suits the scan in D2 and D4; the append D1 becomes $H$ separate writes.
+  \item \shp{T_{\max},H,d}: identical to the natural output row of A2, so the
+        append is one contiguous copy of $D$ floats; a head's keys are then
+        strided by $D$.
+\end{itemize}
+
+\subsection{Correctness conditions for inference}
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Cache equivalence.} For any token sequence, the logits from
+        prefill plus $k$ decode steps equal the last-row logits of an uncached
+        forward pass over the same $T_p+k$ tokens, up to float rounding.
+  \item \textbf{Batch independence.} A query's output does not depend on which
+        other queries share its decode steps, on its slot number, or on stale
+        data left in the slot by an earlier query. Fix the random seed per
+        query, not per batch, to make this testable.
+\end{itemize}
+
+% =====================================================================
+\section{Summary of everything that must exist}
+% =====================================================================
+
+\begin{center}
+\begin{tabular}{@{}lp{112mm}@{}}
+\toprule
+Piece & Contents \\
+\midrule
+Parameters & per block: 2 LayerNorms, 4 linear layers; final LayerNorm; head; frozen random tables \\
+Forward & E0, $L\times$(A1--A10, M1--M5), H1, H2 \\
+Loss & C1 softmax cross-entropy, mean over $B\cdot T$ \\
+Backward & reverse of every forward step, with saved activations of Section~\ref{sec:saved} \\
+Optimiser & global-norm clipping, AdamW with two decay groups, learning-rate schedule \\
+Inference state & slot pool of key and value caches \shp{L,S,H,T_{\max},d} and lengths \\
+Inference compute & prefill (forward that writes the cache), batched decode step (D1--D4 ragged), last-row tail, sampler G1 \\
+Serving loop & continuous batching over slots \\
+Tests & initial loss $\approx\ln V$, overfit one batch, cache equivalence, batch independence \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\end{document}

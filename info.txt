@@ -1,0 +1,99 @@
+GPT-2 KERNEL BUILD ORDER
+Delete each entry when it is written and tested.
+IDs and step labels (A1.., M1.., D1..) match gpt2_kernel_checklist.tex and gpt2_architecture.tex.
+A "+" inside one entry means those operations are fused into a single kernel.
+
+Kernel sequence for one block, forward (what the entries below add up to):
+    GEMM+bias (QKV)  ->  fused attention  ->  GEMM+bias (proj)  ->  residual+LayerNorm
+    ->  GEMM+bias+GELU  ->  GEMM+bias (proj)  ->  residual+LayerNorm (the NEXT block's first LN, or the final LN)
+Only block 1's first LayerNorm is a standalone kernel. There is no standalone residual add and no standalone bias add.
+
+
+=== FORWARD ===
+
+ 1. K0   GEMM core
+         C = op(A) * op(B), plain / A-transposed / B-transposed, overwrite or accumulate (+=),
+         with a tail hook on the output while it is still in registers.
+
+ 2. K3   GEMM + bias
+         Steps A2 (QKV, [N,D]->[N,3D]), A9 (attention proj) and M4 (MLP proj).
+         A9 and M4 write to a scratch buffer that K5 consumes.
+
+ 3. K4   GEMM + bias + GELU
+         Steps M2+M3, [N,D]->[N,F]. Two outputs: G (post-GELU) and Z (pre-GELU, kept for backward).
+
+ 4. K8   GEMM, no bias (head)
+         Step H2, [N,D]->[N,V].
+
+ 5. K2   LayerNorm, standalone: mean + variance + normalise + scale + shift
+         Used only where no residual add comes right before it: block 1's A1 (after the
+         embedding) and the gathered last rows in prefill.
+         Outputs: normalised [N,D], mean [N], r = 1/sqrt(var+eps) [N].
+
+ 6. K5   Residual add + LayerNorm
+         Steps A10+M1, M5 + next block's A1, and last block's M5 + H1.
+         In: residual stream, branch output (bias already added by K3), gamma, beta.
+         Out: new residual stream [N,D], normalised [N,D], mean [N], r [N].
+
+ 7. K1   Embedding lookup + position add
+         Step E0. Positions passed as an array (needed later for decode).
+
+ 8. K12  Fill: zero / constant / seeded normal
+
+ 9. K6+7 Fused attention: QK^T + scale + causal mask + softmax + PV
+         Steps A4+A5+A6+A7 in one kernel. Q, K, V in (heads read by stride), O out in the
+         merged [B,T,D] layout. S and P are never written to memory: process K/V in blocks
+         with a running row max and running row sum (online softmax).
+         Keep the per-row log-sum-exp [B,H,T] for backward instead of P [B,H,T,T].
+
+10. K9   Softmax + cross-entropy + gradient
+         Step C1. One kernel, one row of logits per unit of work; writes dLogits in place
+         over the logits. First loss should be about 10.82.
+
+
+=== BACKWARD (derive, write, gradient-check each before the next) ===
+
+11. K2-bwd  LayerNorm backward: dx + dgamma + dbeta in one kernel, dx ACCUMULATES (dx += ...)
+            Serves both K2 and K5. Accumulating into the residual-gradient buffer is the
+            backward of the residual add, so K5 has no backward kernel of its own.
+            x_hat is rebuilt from the saved LN input, mean and r.
+
+12. K3-bwd  Linear backward, used by K3, K4 and K8:
+              dX  = dY * W^T      GEMM, overwrite
+              dW += X^T * dY      GEMM, accumulate
+              db += column sums of dY      separate small reduction kernel (not K8)
+
+13. K4-bwd  GEMM + gelu'(Z) tail
+            The dX GEMM of M4 (dG = dR * W2^T) multiplies by gelu'(Z) in its tail and writes
+            dZ directly. Then M2's backward is plain K3-bwd with dY = dZ.
+
+14. K6+7-bwd  Fused attention backward: dO in -> dQ, dK, dV out, one kernel
+            Recompute P block by block from Q, K and the saved row log-sum-exp, then in the
+            same pass: dV = P^T dO ; dP = dO V^T ; dS = P*(dP - rowsum(P*dP)) ;
+            dQ = dS K / sqrt(d) ; dK = dS^T Q / sqrt(d).
+            rowsum(P*dP) for row i equals dot(dO_i, O_i), so it needs only O and dO.
+            Writes dQ | dK | dV into one [N,3D] buffer, which is dY for A2's K3-bwd.
+
+
+=== OPTIMISER ===
+
+15. K10  Sum of squares (global gradient norm): per-block partial sums, then one reduce
+
+16. K11  AdamW: grad clip scale + m update + v update + bias correction + weight decay + parameter write
+         One launch per parameter tensor; lr, bias corrections, clip scale, decay passed as scalars.
+
+
+=== INFERENCE ===
+Decode step per block:  K3 (QKV)  ->  K14  ->  K3 (proj)  ->  K5  ->  K4  ->  K3 (proj)  ->  K5
+
+17. K14  Cache append + cached attention: write k,v to cache + scores + scale + softmax + weighted sum of values
+         Steps D1+D2+D3+D4 in one kernel. In: the [Ba,3D] output of the QKV GEMM, slot ids,
+         per-query lengths, the block's K and V caches. Out: [Ba,D].
+         One unit of work per (query, head), looping to that query's own length. No mask, no padding.
+
+18. K13  Prefill cache write
+         Copy the K and V columns of the QKV output for rows 0..Tp-1 into the slot, in cache layout.
+
+19. K15  Row gather (last position of each prompt)
+
+20. K16  Sampler: temperature + top-k + softmax + draw ; plus argmax variant

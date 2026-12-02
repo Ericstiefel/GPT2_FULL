@@ -1,0 +1,641 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=22mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black]{hyperref}
+
+\newcommand{\tn}[1]{\mathbf{#1}}
+\newcommand{\shp}[1]{\ensuremath{[#1]}}
+\newcommand{\gr}[1]{\bar{\tn{#1}}}
+\newcommand{\cb}{$\square$}
+\newcommand{\na}{--}
+\newcommand{\gelu}{\operatorname{gelu}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\LNop}{\operatorname{LN}}
+
+% one kernel entry: #1 id, #2 name
+\newcommand{\kernel}[2]{\subsection*{#1\quad #2}\addcontentsline{toc}{subsection}{#1\quad #2}}
+\newcommand{\boxes}[1]{\par\smallskip\noindent\textbf{Tick off:}\quad #1\par}
+
+\title{GPT-2 Kernel Checklist}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-12mm}
+
+\noindent Working list of every kernel needed for GPT-2 training and cached,
+batched inference, with the backward pass to derive for each. Symbols and step
+labels (A1\dots A10, M1\dots M5, H1, H2, C1, D1\dots D4, G1) are those of
+\nolinkurl{gpt2_architecture.tex}. Throughout, $N=B\cdot T$ is the number of rows
+in a training batch and $\gr{X}=\partial\mathcal{L}/\partial\tn{X}$.
+
+Operations that are conventionally fused are listed as one kernel. The fusions
+chosen here follow two existing CUDA implementations of this architecture,
+llm.c (training) and NVIDIA FasterTransformer (inference);
+Section~\ref{sec:evidence} records what each one does.
+
+\tableofcontents
+
+% =====================================================================
+\section{Master checklist}
+% =====================================================================
+
+\noindent Columns: \textbf{Fwd} forward kernel written; \textbf{Derive}
+backward derived on paper; \textbf{Bwd} backward kernel written; \textbf{Test}
+matches the reference and passes a gradient check.
+
+\begin{center}\small
+\begin{longtable}{@{}lp{58mm}p{40mm}cccc@{}}
+\toprule
+ID & Kernel & Covers steps & Fwd & Derive & Bwd & Test \\
+\midrule
+\endhead
+\multicolumn{7}{@{}l}{\emph{Foundation}} \\
+K0  & GEMM core & every matrix product & \cb & \na & \na & \cb \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Training: forward and backward}} \\
+K1  & Embedding lookup + position add & E0 & \cb & \na & \na & \cb \\
+K2  & LayerNorm, standalone & A1 of block 1; prefill tail & \cb & \cb & \cb & \cb \\
+K3  & Linear: GEMM + bias & A2, A9, M4 & \cb & \cb & \cb & \cb \\
+K4  & Linear + bias + GELU & M2 + M3 & \cb & \cb & \cb & \cb \\
+K5  & Residual add + LayerNorm & A10 + M1; M5 + next A1; M5 + H1 & \cb & \na & \na & \cb \\
+K6+7 & Fused attention: $\tn{Q}\tn{K}^{\top}$ + scale + mask + softmax + $\tn{P}\tn{V}$ & A4 + A5 + A6 + A7 (A3, A8 by stride) & \cb & \cb & \cb & \cb \\
+K8  & Head: GEMM, no bias & H2 & \cb & \cb & \cb & \cb \\
+K9  & Softmax cross-entropy, loss and gradient together & C1 & \cb & \cb & \cb & \cb \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Training: optimiser and utilities}} \\
+K10 & Sum of squares (gradient norm) & clipping & \cb & \na & \na & \cb \\
+K11 & AdamW update with clip scale & optimiser & \cb & \na & \na & \cb \\
+K12 & Fill: zero, constant, normal random & init, zeroing gradients & \cb & \na & \na & \cb \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Inference}} \\
+K13 & Prefill cache write & prefill & \cb & \na & \na & \cb \\
+K14 & Cache append + cached attention, ragged batch & D1 + D2 + D3 + D4 & \cb & \na & \na & \cb \\
+K15 & Row gather (last position of each prompt) & prefill tail & \cb & \na & \na & \cb \\
+K16 & Sampler & G1 & \cb & \na & \na & \cb \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Optional, after everything above works}} \\
+O1  & Dropout mask + apply & three sites & \cb & \cb & \cb & \cb \\
+O2  & Embedding backward (scatter-add) and tied head & E0, H2 & \cb & \cb & \cb & \cb \\
+O3  & Half precision / mixed precision variants & all & \cb & \na & \cb & \cb \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+\paragraph{Not kernels.} A3 (split heads) and A8 (merge heads) are index
+arithmetic: head $h$ is columns $[hd,\,hd+d)$ of the \shp{B,T,D} tensor, read
+with a stride. There is no standalone residual add and no standalone bias
+add: the residual add lives in K5, every bias in a GEMM tail, and in backward
+the residual is a buffer that K2-bwd accumulates into.
+
+% =====================================================================
+\section{Where each kernel is called}
+% =====================================================================
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Step & Forward & Backward \\
+\midrule
+E0 & K1 & none (frozen) \\
+A1, block 1 & K2 & K2-bwd (only $\bar{\boldsymbol{\gamma}},\bar{\boldsymbol{\beta}}$ needed) \\
+A2 & K3 & K3-bwd \\
+A4--A7 & K6+7 & K6+7-bwd \\
+A9 & K3 & K3-bwd \\
+A10 + M1 & K5 & K2-bwd, accumulating into $\gr{X}'$ \\
+M2 + M3 & K4 & K3-bwd on $\gr{Z}$ \\
+M4 & K3 & K3-bwd with the $\gelu'$ tail (K4-bwd) \\
+M5 + next A1 & K5 & K2-bwd, accumulating into $\gr{X}_{\ell}$ \\
+M5 + H1, last block & K5 & K2-bwd \\
+H2 & K8 & K3-bwd without bias \\
+C1 & K9 & (same kernel) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent One block, forward: K3 $\to$ K6+7 $\to$ K3 $\to$ K5 $\to$ K4 $\to$ K3 $\to$ K5,
+where the last K5 already produces the next block's normalised input.
+Per training step: one K2, $2L$ K5, $4L+1$ forward matrix products
+of the linear kind, $L$ fused attention calls, one loss, and roughly
+twice as many matrix products again in backward.
+
+% =====================================================================
+\section{Kernel specifications}
+% =====================================================================
+
+% ---------------------------------------------------------------
+\kernel{K0}{GEMM core}
+
+\noindent\textbf{Computes} $\tn{C} \leftarrow \alpha\,\mathrm{op}(\tn{A})\,\mathrm{op}(\tn{B}) + \beta\,\tn{C}$,
+where op is identity or transpose.
+
+\noindent\textbf{Why first.} Nearly all the arithmetic in the model is this.
+K3, K4, K5 and K8 are this kernel plus a small tail; their backward passes are
+this kernel with a transpose flag.
+
+\noindent\textbf{Variants needed.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item plain: $\tn{X}\tn{W}$ \shp{N,\mathrm{in}}$\times$\shp{\mathrm{in},\mathrm{out}} (forward of every linear layer);
+  \item second operand transposed: $\gr{Y}\tn{W}^{\top}$ (input gradient);
+  \item first operand transposed: $\tn{X}^{\top}\gr{Y}$ (weight gradient);
+\end{itemize}
+
+\noindent\textbf{Shapes that matter.} $N\times D\times 3D$, $N\times D\times D$,
+$N\times D\times F$, $N\times F\times D$, and the head $N\times D\times V$
+with $V=50257$, which is not a multiple of anything convenient.
+
+\noindent\textbf{An epilogue hook.} Design the kernel so a per-element or
+per-row tail (add bias, apply GELU, add residual, multiply by a saved
+derivative) can run on the output while it is still in registers or cache.
+That hook is what makes K3--K5 fused kernels rather than separate passes.
+
+\boxes{\cb\ plain \quad \cb\ transposed variants \quad \cb\ epilogue hook \quad \cb\ matches reference on all five shapes}
+
+% ---------------------------------------------------------------
+\kernel{K1}{Embedding lookup + position add}
+
+\noindent\textbf{Forward.} $\tn{X}_0[b,t,:] = \tn{E}[\mathrm{tok}_{b,t},:] + \tn{E}_{\mathrm{pos}}[p_{b,t},:]$.
+In training $p_{b,t}=t$. At decode time each row has its own position
+$p_a=n_a$, so take positions as an array rather than assuming $0\dots T-1$.
+
+\noindent\textbf{Backward.} None; tables are frozen. $\gr{X}_0$ is not needed,
+which also means the input-gradient half of block 1's A1 backward can be
+skipped.
+
+\boxes{\cb\ forward \quad \cb\ per-row positions supported}
+
+% ---------------------------------------------------------------
+\kernel{K2}{LayerNorm, standalone}
+
+\noindent\textbf{Forward.} Per row of length $D$: mean, biased variance,
+normalise, scale by $\boldsymbol{\gamma}$, shift by $\boldsymbol{\beta}$, all
+in one kernel. Input \shp{N,D}; outputs the normalised tensor \shp{N,D}, the
+mean \shp{N} and $r=1/\sqrt{\sigma^2+\epsilon}$ \shp{N}.
+
+\noindent\textbf{Where it is used.} Only where no residual add comes
+immediately before it: A1 of block 1 (right after E0) and the gathered last
+rows in prefill. Every other LayerNorm in the model is part of K5.
+
+\noindent\textbf{Backward to derive.} Given $\gr{y}$ \shp{N,D}, $\hat{\tn{x}}$, $r$, $\boldsymbol{\gamma}$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item $\bar{\boldsymbol{\beta}}$ \shp{D} and $\bar{\boldsymbol{\gamma}}$ \shp{D}: reductions down the $N$ rows;
+  \item $\gr{x}$ \shp{N,D}: the part worth deriving carefully, because $\mu$
+        and $\sigma$ both depend on every element of the row.
+\end{itemize}
+
+\noindent\textbf{Details.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item One backward kernel computes $\gr{x}$, $\bar{\boldsymbol{\gamma}}$ and
+        $\bar{\boldsymbol{\beta}}$ together and serves both K2 and K5.
+  \item $\gr{x}$ is \emph{accumulated} ($\gr{x}\mathrel{+}=\dots$) into the
+        residual-gradient buffer. That accumulation is the backward of the
+        residual add.
+  \item $\hat{\tn{x}}$ is rebuilt in backward from the saved LayerNorm input,
+        mean and $r$, so only two \shp{N} vectors are stored per LayerNorm on
+        top of the residual stream.
+  \item For block 1's A1 the $\gr{x}$ output is not needed (frozen tables).
+\end{itemize}
+
+\boxes{\cb\ forward \quad \cb\ derive $\bar{\boldsymbol{\gamma}},\bar{\boldsymbol{\beta}}$ \quad \cb\ derive $\gr{x}$ \quad \cb\ fused backward with accumulate \quad \cb\ gradient check}
+
+% ---------------------------------------------------------------
+\kernel{K3}{Linear: GEMM + bias}
+
+\noindent\textbf{Forward.} $\tn{Y}=\tn{X}\tn{W}+\tn{b}$, bias added in the
+GEMM tail. Used for A2 (\shp{N,D}$\to$\shp{N,3D}), A9 and M4. The outputs of
+A9 and M4 go to a scratch buffer that K5 consumes.
+
+\noindent\textbf{Backward to derive.} Given $\gr{Y}$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item $\gr{X}$ \shp{N,\mathrm{in}}: a GEMM, overwriting;
+  \item $\gr{W}$ \shp{\mathrm{in},\mathrm{out}}: a GEMM, accumulating ($\mathrel{+}=$);
+  \item $\gr{b}$ \shp{\mathrm{out}}: a column reduction, its own small kernel.
+\end{itemize}
+
+\noindent\textbf{Details.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item For A2 the incoming gradient is $[\gr{Q}\,|\,\gr{K}\,|\,\gr{V}]$, written
+        by K6+7-bwd into one \shp{N,3D} buffer, so no concatenation step exists.
+  \item For A9 and M4 the incoming gradient is the residual-gradient buffer itself.
+  \item For M4 the $\gr{X}$ GEMM carries the $\gelu'$ tail described under K4.
+\end{itemize}
+
+\boxes{\cb\ forward \quad \cb\ derive $\gr{X},\gr{W},\gr{b}$ \quad \cb\ backward GEMMs \quad \cb\ bias reduction kernel \quad \cb\ gradient check}
+
+% ---------------------------------------------------------------
+\kernel{K4}{Linear + bias + GELU}
+
+\noindent\textbf{Forward.} $\tn{G}=\gelu(\tn{M}\tn{W}_1+\tn{b}_1)$, bias and
+activation both in the epilogue. Output \shp{N,F}. Backward needs the
+derivative $\gelu'(\tn{Z})$, so either save $\tn{Z}$ alongside $\tn{G}$ or have
+the epilogue write $\gelu'(\tn{Z})$ directly as a second output.
+
+\noindent\textbf{Fusion.} Bias plus activation as a GEMM tail is the standard
+fusion for a dense layer.
+
+\noindent\textbf{Backward to derive.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item $\gelu'(z)$ for the tanh form of GELU;
+  \item $\gr{Z}=\gr{G}\odot\gelu'(\tn{Z})$, then the three linear gradients of K3 with $\gr{Y}=\gr{Z}$.
+\end{itemize}
+
+\noindent\textbf{Details.} $\gr{G}$ is produced by the input-gradient GEMM of
+M4 (K3-bwd). Fusing the multiply by $\gelu'(\tn{Z})$ into that GEMM's epilogue
+yields $\gr{Z}$ directly and removes a pass over an \shp{N,F} tensor, the
+widest activation in the model.
+
+\boxes{\cb\ forward \quad \cb\ derive $\gelu'$ \quad \cb\ backward \quad \cb\ gradient check}
+
+% ---------------------------------------------------------------
+\kernel{K5}{Residual add + LayerNorm}
+
+\noindent\textbf{Forward.} $\tn{X}_{\mathrm{new}}=\tn{X}_{\mathrm{res}}+\tn{Y}$
+and $\LNop(\tn{X}_{\mathrm{new}})$ in one pass over each row. Inputs: the
+residual stream, the branch output $\tn{Y}$ (bias already added by K3),
+$\boldsymbol{\gamma}$, $\boldsymbol{\beta}$. Outputs: the new residual stream
+\shp{N,D}, the normalised tensor \shp{N,D}, mean \shp{N}, $r$ \shp{N}.
+
+\noindent\textbf{Where it is used.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item A10 + M1: $\tn{X}'=\tn{X}+\tn{U}$, $\tn{M}=\LNop(\tn{X}')$;
+  \item M5 + the \emph{next} block's A1: $\tn{X}_\ell=\tn{X}'+\tn{R}$,
+        $\tn{A}_{\ell+1}=\LNop(\tn{X}_\ell)$, a fusion across the block boundary;
+  \item last block: M5 + H1.
+\end{itemize}
+
+\noindent\textbf{Fusion.} LayerNorm does almost no arithmetic per byte moved,
+so as a separate kernel it only re-reads what the residual add just wrote.
+Together they read two tensors and write two.
+
+\noindent\textbf{Backward.} No kernel of its own: K2-bwd, accumulating into
+the residual-gradient buffer.
+
+\noindent\textbf{Details.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item The same kernel runs at decode time on \shp{B_a,D}.
+  \item Alternative split: run the projection GEMM without bias and add the
+        bias here too (bias + residual + LayerNorm). Equivalent pass count;
+        choose one and keep it everywhere.
+\end{itemize}
+
+\boxes{\cb\ forward \quad \cb\ both outputs match reference \quad \cb\ cross-block use \quad \cb\ decode use}
+
+% ---------------------------------------------------------------
+\kernel{K6+7}{Fused attention: $\tn{Q}\tn{K}^{\top}$ + scale + causal mask + softmax + $\tn{P}\tn{V}$}
+
+\noindent\textbf{Forward.} One kernel for A4--A7. For each $(b,h)$:
+$\tn{O}_i=\sum_{j\le i}\softmax_j\big(\tn{Q}_i\cdot\tn{K}_j/\sqrt d\big)\,\tn{V}_j$.
+Inputs are the $\tn{Q}$, $\tn{K}$, $\tn{V}$ column ranges of the A2 output,
+read with stride; output goes straight into columns $[hd,\,hd+d)$ of
+$\tn{O}_m$ \shp{B,T,D}, so A3 and A8 cost nothing.
+
+\noindent\textbf{Fusion.} This is the fusion used by FlashAttention-style
+kernels: neither $\tn{S}$ nor $\tn{P}$ is ever written to memory. Keys and
+values are consumed in blocks; each query row carries a running maximum, a
+running sum of exponentials and a running weighted sum of values, rescaled
+whenever the maximum changes (online softmax). Read the FlashAttention paper
+for the blocking scheme before designing this one.
+
+\noindent\textbf{Saved for backward.} The per-row log-sum-exp
+$\ell_i=\log\sum_{j\le i}\exp\tn{S}_{ij}$, shape \shp{B,H,T}, plus $\tn{Q}$,
+$\tn{K}$, $\tn{V}$, $\tn{O}_m$ which exist anyway. Not $\tn{P}$.
+
+\noindent\textbf{Backward to derive.} One kernel, $\gr{O}$ in, $\gr{Q}$,
+$\gr{K}$, $\gr{V}$ out:
+\begin{itemize}[leftmargin=*,nosep]
+  \item $\gr{V}$ and $\gr{P}$ through the mix $\tn{O}=\tn{P}\tn{V}$;
+  \item $\gr{S}$ through the row softmax (each row's Jacobian is not diagonal);
+  \item $\gr{Q}$ and $\gr{K}$ through the scaled product; $\gr{K}$ collects
+        from every query row at or after it;
+  \item show that the row term $\sum_k\tn{P}_{ik}\gr{P}_{ik}$ equals
+        $\gr{O}_i\cdot\tn{O}_i$, so it needs no pass over the row;
+  \item confirm that masked entries get zero gradient without special handling.
+\end{itemize}
+
+\noindent\textbf{Details.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item Backward recomputes $\tn{P}_{ij}=\exp(\tn{S}_{ij}-\ell_i)$ block by
+        block and uses it immediately; $\gr{P}$ and $\gr{S}$ are never stored either.
+  \item The mask is a loop bound, not a stored $-\infty$. Row $i$ has $i+1$
+        live entries, so work per row is uneven.
+  \item $\gr{Q}$, $\gr{K}$, $\gr{V}$ go into the three column ranges of the
+        \shp{N,3D} buffer for K3-bwd.
+  \item For testing, a slow reference that does materialise $\tn{P}$ is worth
+        keeping on the host side.
+\end{itemize}
+
+\boxes{\cb\ forward \quad \cb\ derive $\gr{V},\gr{P}$ \quad \cb\ derive softmax backward \quad \cb\ derive $\gr{Q},\gr{K}$ \quad \cb\ fused backward \quad \cb\ gradient check}
+
+% ---------------------------------------------------------------
+\kernel{K8}{Head: GEMM without bias}
+
+\noindent\textbf{Forward.} $\boldsymbol{\Lambda}=\tn{N}\tn{W}_u$,
+\shp{N,D}$\times$\shp{D,V}. The largest single product in the model and the
+largest activation, $N\cdot V$ floats (about 206\,MB per 1024 rows).
+
+\noindent\textbf{Backward to derive.} $\gr{N}$ and $\gr{W}_u$ as in K3, no
+bias. Both are again $N\times D\times V$ sized products.
+
+\noindent\textbf{Details.} At inference this runs on $B_a$ rows only (one per
+active query), never on the whole prompt.
+
+\boxes{\cb\ forward \quad \cb\ backward \quad \cb\ gradient check}
+
+% ---------------------------------------------------------------
+\kernel{K9}{Softmax cross-entropy, loss and gradient together}
+
+\noindent\textbf{Forward and backward in one kernel.} Per row of
+$\boldsymbol{\Lambda}$ \shp{V} with target $y$: stable log-sum-exp, loss
+contribution, and $\gr{\Lambda}$ for that row. The row loss values are then
+averaged over $N$.
+
+\noindent\textbf{Fusion.} Softmax and the log are always combined; computing
+them separately loses precision and the combined gradient is far simpler than
+either piece.
+
+\noindent\textbf{Backward to derive.} $\partial\mathcal{L}/\partial\boldsymbol{\Lambda}$,
+including the $1/N$ from the mean. It should collapse to a very short
+expression; if yours does not, keep simplifying.
+
+\noindent\textbf{Details.} $\gr{\Lambda}$ can overwrite $\boldsymbol{\Lambda}$
+in place, since nothing else reads the logits in training.
+
+\boxes{\cb\ loss \quad \cb\ derive gradient \quad \cb\ fused kernel \quad \cb\ first loss $\approx \ln V = 10.82$ \quad \cb\ gradient check}
+
+% ---------------------------------------------------------------
+\kernel{K10}{Sum of squares}
+
+\noindent Reduction of $\sum g^2$ over a tensor; summed over all parameter
+gradients to give the global norm. Accumulate in higher precision or pairwise
+if the plain sum drifts.
+
+\boxes{\cb\ kernel \quad \cb\ matches reference}
+
+% ---------------------------------------------------------------
+\kernel{K11}{AdamW update with clip scale}
+
+\noindent One elementwise pass per parameter tensor that reads $g$, updates
+$m$ and $v$, and writes $\theta$. Scalars passed in: clip factor $c$ (applied
+to $g$ on the fly, so clipping is not a separate pass), $\eta_k$, $\beta_1$,
+$\beta_2$, the two bias-correction terms for step $k$, $\epsilon_{\mathrm{adam}}$,
+and $\lambda$ (zero for biases and LayerNorm parameters).
+
+\boxes{\cb\ kernel \quad \cb\ decay groups \quad \cb\ learning-rate schedule \quad \cb\ matches reference over several steps}
+
+% ---------------------------------------------------------------
+\kernel{K12}{Fill}
+
+\noindent Zero a tensor; set a constant ($\boldsymbol{\gamma}=1$); fill with
+$\mathcal{N}(0,\mathrm{std}^2)$ from a seeded generator (weights, the frozen
+tables). Random token ids and targets can come from the host.
+
+\boxes{\cb\ zero / constant \quad \cb\ seeded normal}
+
+% ---------------------------------------------------------------
+\kernel{K13}{Prefill cache write}
+
+\noindent Copy the $\tn{K}$ and $\tn{V}$ column ranges of the A2 output for
+the $T_p$ prompt rows into rows $0\dots T_p-1$ of the slot, converting to the
+cache layout. The cache layout decision (architecture document, Section~6.4)
+is made here and in K14.
+
+\boxes{\cb\ kernel \quad \cb\ layout chosen and measured}
+
+% ---------------------------------------------------------------
+\kernel{K14}{Cache append + cached attention, ragged batch}
+
+\noindent\textbf{Forward only, one kernel for D1--D4.} Inputs: the
+\shp{B_a,3D} output of the QKV GEMM (K3), \texttt{slot}\shp{B_a},
+\texttt{len}\shp{S}, the block's key and value caches. For each $(a,h)$:
+write $\tn{k}$ and $\tn{v}$ into the cache at position
+$\texttt{len}[\texttt{slot}_a]$; then with $n=\texttt{len}[\texttt{slot}_a]+1$:
+scores against $n$ keys, scale, softmax over $n$ entries, weighted sum of $n$
+values. Output \shp{B_a,D}, already merged.
+
+\noindent\textbf{Fusion.} With one query row per head there is no $T\times T$
+matrix, so the whole of decode attention, including the cache write, is one
+kernel with a score buffer of at most $T_{\max}$ floats.
+
+\noindent\textbf{Details.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item One unit of parallel work per (query, head), looping to that query's
+        own length. No padding to the longest query, no mask.
+  \item Work per unit varies from 1 to $T_{\max}$ rows.
+  \item A finished query's units can return immediately if finished queries
+        are kept in the batch instead of being compacted out.
+\end{itemize}
+
+\boxes{\cb\ single query \quad \cb\ ragged batch \quad \cb\ equals K6+7 last row}
+
+% ---------------------------------------------------------------
+\kernel{K15}{Row gather}
+
+\noindent Copy row $T_a-1$ of each prompt from $\tn{X}_L$ \shp{B,T,D} into a
+packed \shp{B,D} matrix, so H1 and H2 run only on the rows whose logits are
+wanted.
+
+\boxes{\cb\ kernel}
+
+% ---------------------------------------------------------------
+\kernel{K16}{Sampler}
+
+\noindent Per row of logits \shp{B_a,V}: scale by $1/\tau$, optional top-$k$
+cut, softmax, draw one index from a per-query random stream. Plus a greedy
+$\arg\max$ variant, which is also the deterministic mode used by the
+equivalence tests.
+
+\boxes{\cb\ argmax \quad \cb\ temperature \quad \cb\ top-$k$ \quad \cb\ per-query seeding}
+
+% =====================================================================
+\section{Host-side pieces (not kernels)}
+% =====================================================================
+
+\begin{itemize}[leftmargin=*]
+  \item[\cb] Parameter, gradient, $m$, $v$ allocation; one flat registry so
+             K10--K12 can loop over all tensors.
+  \item[\cb] Activation storage for backward (architecture document, Section~5.3).
+  \item[\cb] Forward driver, backward driver, training loop with the learning-rate schedule.
+  \item[\cb] Cache slot pool: allocation \shp{L,S,H,T_{\max},d} $\times 2$, lengths, free list.
+  \item[\cb] Prefill driver (single prompt; then right-padded batch).
+  \item[\cb] Batched decode step over the active list.
+  \item[\cb] Continuous-batching loop: admit, decode, retire.
+  \item[\cb] Reference model (NumPy or PyTorch) that dumps every intermediate
+             tensor for the same weights and inputs.
+\end{itemize}
+
+% =====================================================================
+\section{Tests}
+% =====================================================================
+
+\begin{itemize}[leftmargin=*]
+  \item[\cb] Each forward kernel against the reference on small random shapes
+             and on the real shapes.
+  \item[\cb] Each backward kernel by finite differences: perturb one input
+             element by $\pm h$, compare $(f(x+h)-f(x-h))/2h$ with the
+             analytic value. Do this in double precision or on tiny sizes;
+             single precision makes the comparison noisy.
+  \item[\cb] Each backward kernel against the reference's automatic gradients.
+  \item[\cb] Whole model forward: first loss $\approx\ln V\approx10.82$.
+  \item[\cb] Whole model backward: every parameter gradient matches the reference.
+  \item[\cb] Overfit one fixed batch: loss falls towards zero.
+  \item[\cb] Cache equivalence: prefill + $k$ decode steps equals an uncached
+             forward over the same tokens (greedy sampling).
+  \item[\cb] Batch independence: a query gives the same tokens alone, in a
+             full batch, in any slot, and in a slot previously used by a longer query.
+  \item[\cb] Right-padded batched prefill equals single-prompt prefill.
+\end{itemize}
+
+% =====================================================================
+\section{Suggested order}
+% =====================================================================
+
+\begin{enumerate}[leftmargin=*]
+  \item Reference model and tensor dumps.
+  \item K0, then K3, K4, K8 as thin layers on top of it.
+  \item K2, K5, K1, K12.
+  \item K6+7, the fused attention kernel.
+  \item K9. Forward pass complete: check the first loss.
+  \item Backward of K9, K8, K2, K3, K4, then K6+7. Gradient-check each
+        before moving on.
+  \item K10, K11. Overfit one batch.
+  \item K14, K13, K15, K16 for one query. Cache equivalence.
+  \item Slot pool, batched decode, continuous batching. Batch independence.
+  \item Only now: profile, then revisit fusion choices and the optional items.
+\end{enumerate}
+
+% =====================================================================
+\section{Evidence for the fusion choices}\label{sec:evidence}
+% =====================================================================
+
+\noindent What two existing CUDA implementations of this architecture do,
+read from their source.
+
+\paragraph{llm.c (Karpathy), training.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item Residual add + LayerNorm is one kernel
+        (\texttt{fused\_residual\_forward\_kernel5}) that writes the residual
+        sum, the normalised tensor, the mean and the reciprocal standard
+        deviation. It is called twice per block; the second call normalises
+        for the \emph{next} block (``fusion across blocks''). Only the very
+        first LayerNorm is standalone.
+  \item Bias is added in the matrix-product epilogue (cuBLASLt). GELU can be
+        fused there as well, with the pre-activation written to a second
+        buffer, and its derivative fused into the backward product. That
+        option defaults to on only for the newest GPUs because the library's
+        fused path was slow elsewhere, which is a property of that library.
+  \item LayerNorm backward is one kernel for $\gr{x}$,
+        $\bar{\boldsymbol{\gamma}}$, $\bar{\boldsymbol{\beta}}$ and
+        accumulates into the residual gradient; there is no residual-add
+        backward kernel.
+  \item The bias gradient is a separate reduction kernel. Weight gradients
+        accumulate, activation gradients overwrite.
+  \item Softmax + cross-entropy + gradient is one kernel writing the gradient
+        in place over the logits.
+  \item AdamW is one kernel per parameter tensor with the clip scale and
+        weight decay inside. Embedding lookup + position add is one kernel.
+  \item Without cuDNN, attention is batched products plus one
+        scale + mask + softmax kernel; with cuDNN it calls the library's
+        fused attention (that file was not read).
+\end{itemize}
+
+\paragraph{FasterTransformer (NVIDIA), inference with a KV cache.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item Matrix products run without bias; the bias is folded into the next
+        glue kernel.
+  \item After the attention projection: bias + residual + LayerNorm of the
+        MLP input in one kernel
+        (\texttt{invokeGeneralAddBiasResidualPreLayerNorm}), writing both the
+        residual stream and the normalised tensor.
+  \item After the first MLP product: bias + GELU in one kernel. After the
+        second: bias + residual in one kernel, with each block's first
+        LayerNorm standalone (it does not fuse across blocks).
+  \item Decode attention is one kernel taking the raw QKV product output:
+        bias add, cache handling, scores, softmax and value sum, one thread
+        block per (sequence, head), with a per-sequence length array and a
+        \texttt{finished} flag for early exit. Parts of that kernel body were
+        read only in summary.
+\end{itemize}
+
+\paragraph{OpenAI's release} is plain TensorFlow 1.x built from stock
+operations (separate matmul, bias add, normalisation); it contains no fused
+or custom kernels to copy.
+
+\paragraph{Sources.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item \url{https://github.com/karpathy/llm.c}: \texttt{train\_gpt2.cu} and \texttt{llmc/*.cuh}
+  \item \url{https://github.com/NVIDIA/FasterTransformer}: \texttt{kernels/} and \texttt{models/multi\_gpu\_gpt/}
+  \item \url{https://github.com/openai/gpt-2}: \texttt{src/model.py}
+\end{itemize}
+
+\newpage
+% =====================================================================
+\section{Answer key for the backward passes}
+% =====================================================================
+
+\noindent\emph{Derive first; use this page to check.} Row-vector convention,
+$\odot$ is elementwise.
+
+\paragraph{Linear, $\tn{Y}=\tn{X}\tn{W}+\tn{b}$ (K3, K4, K5, K8).}
+\[
+  \gr{X}=\gr{Y}\,\tn{W}^{\top},\qquad
+  \gr{W}=\tn{X}^{\top}\gr{Y},\qquad
+  \gr{b}=\textstyle\sum_{n}\gr{Y}[n,:].
+\]
+
+\paragraph{Residual add, $\tn{X}_{\mathrm{out}}=\tn{X}_{\mathrm{res}}+\tn{Y}$.}
+$\gr{X}_{\mathrm{res}}=\gr{X}_{\mathrm{out}}$ and $\gr{Y}=\gr{X}_{\mathrm{out}}$.
+
+\paragraph{GELU, tanh form (K4).} With $c=\sqrt{2/\pi}$, $a=0.044715$,
+$u=c\,(z+a z^3)$, $t=\tanh u$:
+\[
+  \gelu'(z)=\tfrac12(1+t)+\tfrac12\,z\,(1-t^2)\,c\,(1+3a z^2),
+  \qquad \gr{Z}=\gr{G}\odot\gelu'(\tn{Z}).
+\]
+
+\paragraph{LayerNorm (K2).} Per row, with $\hat{\tn{x}}$ and
+$r=1/\sqrt{\sigma^2+\epsilon}$ from forward, and
+$\tn{g}=\gr{y}\odot\boldsymbol{\gamma}$:
+\[
+  \gr{x}=r\left(\tn{g}-\operatorname{mean}(\tn{g})-\hat{\tn{x}}\,\operatorname{mean}(\tn{g}\odot\hat{\tn{x}})\right),
+\]
+where both means are over the $D$ elements of the row. Across rows:
+\[
+  \bar{\boldsymbol{\gamma}}=\textstyle\sum_n \gr{y}[n,:]\odot\hat{\tn{x}}[n,:],\qquad
+  \bar{\boldsymbol{\beta}}=\textstyle\sum_n \gr{y}[n,:].
+\]
+
+\paragraph{Attention mix, $\tn{O}=\tn{P}\tn{V}$ per $(b,h)$ (K6+7).}
+\[
+  \gr{V}=\tn{P}^{\top}\gr{O},\qquad \gr{P}=\gr{O}\,\tn{V}^{\top}.
+\]
+
+\paragraph{Row softmax, $\tn{P}_{i,:}=\softmax(\tn{S}_{i,:})$ (K6+7).}
+\[
+  \gr{S}_{ij}=\tn{P}_{ij}\Big(\gr{P}_{ij}-\textstyle\sum_{k}\tn{P}_{ik}\,\gr{P}_{ik}\Big),
+  \qquad \textstyle\sum_{k}\tn{P}_{ik}\,\gr{P}_{ik}=\gr{O}_i\cdot\tn{O}_i .
+\]
+Masked entries have $\tn{P}_{ij}=0$, so $\gr{S}_{ij}=0$ there automatically.
+
+\paragraph{Scaled scores, $\tn{S}=\tn{Q}\tn{K}^{\top}/\sqrt d$ per $(b,h)$ (K6+7).}
+\[
+  \gr{Q}=\tfrac{1}{\sqrt d}\,\gr{S}\,\tn{K},\qquad
+  \gr{K}=\tfrac{1}{\sqrt d}\,\gr{S}^{\top}\tn{Q}.
+\]
+
+\paragraph{Softmax cross-entropy with mean over $N=BT$ rows (K9).}
+\[
+  \gr{\Lambda}[n,v]=\frac{1}{N}\Big(\softmax(\boldsymbol{\Lambda}[n,:])_v-\mathbf{1}[v=y_n]\Big).
+\]
+
+\paragraph{Joins.} $\gr{X}'=\gr{X}_{\ell}+(\text{M1 backward output})$ and
+$\gr{X}_{\ell-1}=\gr{X}'+(\text{A1 backward output})$.
+
+\end{document}

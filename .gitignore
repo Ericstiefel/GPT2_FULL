@@ -1,0 +1,23 @@
+# Build outputs
+*.exe
+*.exp
+*.lib
+*.obj
+*.pdb
+*.ilk
+
+# Nsight Compute profiler reports
+*.ncu-rep
+
+# LaTeX intermediates (the .tex and the built .pdf are kept)
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+*.fls
+*.fdb_latexmk
+
+# Editor and tool state
+.vscode/
+.claude/
